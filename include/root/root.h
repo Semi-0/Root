@@ -1,18 +1,7 @@
 #pragma once
 
 // ============================================================================
-// ROOT - Functional Reactive Programming Library for Embedded Systems
-// Version 3.1 (Simplified: Pipe for signals, methods for behaviors)
-// ============================================================================
-//
-// Copyright (c) 2026
-// Library: Root - Functional Reactive Programming for Embedded C++
-//
-// Design Philosophy:
-// - Pipe operators (|) for signal transformations (pure functions)
-// - Method chaining (.) for behavior creation (stateful operations)
-// - Memory-safe arena allocation for embedded systems
-// - Zero heap allocations during runtime
+// ADVANCED ESP32 FRP - V3.1 (Fixed SFINAE Pipes + Patcher + Legacy Support)
 // ============================================================================
 
 #include <cmath>
@@ -35,14 +24,14 @@ inline unsigned long millis() {
 #define MILLIS_DEFINED
 #endif
 #include <iostream>
-#define LOG_ERROR(msg) std::cerr << "[ROOT ERROR] " << msg << std::endl
+#define LOG_ERROR(msg) std::cerr << "[FRP ERROR] " << msg << std::endl
 #else
 #include "esp_timer.h"
 #include "esp_log.h"
 inline unsigned long millis() {
     return (unsigned long)(esp_timer_get_time() / 1000);
 }
-#define LOG_ERROR(msg) ESP_LOGE("ROOT", "%s", msg)
+#define LOG_ERROR(msg) ESP_LOGE("FRP", "%s", msg)
 #endif
 
 // ============================================================================
@@ -97,6 +86,74 @@ struct Window {
     const T& current() const { return last(0); }
     bool has(size_t index) const { return full || (index < head); }
     size_t size() const { return full ? N : head; }
+};
+
+// --- CAUSAL WINDOW (Time-Aware with Demand Tracking) ---
+template<typename T, size_t MAX_N>
+struct CausalWindow {
+    struct Entry { 
+        T value; 
+        uint32_t dt; 
+    };
+    Entry buffer[MAX_N];
+    size_t head = 0;
+    size_t count = 0;
+    size_t demand_limit = 1; // Start with 1-sample memory (Demand Aware)
+
+    void push(T val, uint32_t dt) {
+        buffer[head % MAX_N] = {val, dt};
+        head++;
+        if (count < MAX_N) count++;
+    }
+
+    // Yampa-style Lookup: "Give me the value from X milliseconds ago"
+    T lookup_ms(uint32_t ms_ago) const {
+        if (count == 0) return T{}; // Empty window
+        
+        uint32_t total_dt = 0;
+        // Start from most recent and work backwards
+        for (size_t i = 0; i < count; i++) {
+            size_t idx = (head - 1 - i + MAX_N) % MAX_N;
+            
+            // If we've accumulated enough time, this entry was active
+            if (total_dt >= ms_ago) {
+                return buffer[idx].value;
+            }
+            
+            // Add this entry's dt to the total (before checking next)
+            total_dt += buffer[idx].dt;
+        }
+        
+        // If we haven't found it, return the oldest entry
+        size_t oldest_idx = (head - count + MAX_N) % MAX_N;
+        return buffer[oldest_idx].value;
+    }
+
+    // Standard Index Lookup (with demand tracking)
+    const T& last(size_t index) {
+        if (index >= demand_limit) demand_limit = std::min(MAX_N, index + 1);
+        if (index >= count) index = count - 1;
+        size_t idx = (head - 1 - index + MAX_N) % MAX_N;
+        return buffer[idx].value;
+    }
+    
+    // Const version for read-only access
+    const T& last(size_t index) const {
+        if (index >= count) {
+            if (count == 0) return buffer[0].value; // Fallback
+            index = count - 1;
+        }
+        size_t idx = (head - 1 - index + MAX_N) % MAX_N;
+        return buffer[idx].value;
+    }
+
+    const T& current() const { 
+        if (count == 0) return buffer[0].value; // Fallback
+        return buffer[(head - 1 + MAX_N) % MAX_N].value; 
+    }
+
+    size_t size() const { return count; }
+    bool has(size_t index) const { return index < count; }
 };
 
 template<typename T>
@@ -157,7 +214,7 @@ struct EngineStats {
 };
 
 template<size_t MEMORY_POOL_SIZE = 4096, size_t MAX_TASKS = 64, size_t MAX_SIGNAL_BYTES = 48>
-class RootEngine {
+class EspFRP {
 private:
     alignas(void*) uint8_t memory_pool_[MEMORY_POOL_SIZE];
     size_t pool_offset_ = 0;
@@ -174,7 +231,7 @@ private:
     std::function<void(const char*)> error_handler_;
 
 public:
-    RootEngine() : pool_offset_(0), task_count_(0) {
+    EspFRP() : pool_offset_(0), task_count_(0) {
         error_handler_ = [](const char* msg) { LOG_ERROR(msg); };
     }
 
@@ -186,7 +243,7 @@ public:
     T* manage(const T& data) {
         size_t aligned_size = (sizeof(T) + alignof(void*) - 1) & ~(alignof(void*) - 1);
         if (pool_offset_ + aligned_size > MEMORY_POOL_SIZE) {
-            error_handler_("ROOT Fatal: Pool exhausted in manage()");
+            error_handler_("FRP Fatal: Pool exhausted in manage()");
             throw std::bad_alloc();
         }
         void* ptr = &memory_pool_[pool_offset_];
@@ -199,7 +256,7 @@ public:
     T* allocate_behavior(Args&&... args) {
         size_t aligned_size = (sizeof(T) + alignof(void*) - 1) & ~(alignof(void*) - 1);
         if (pool_offset_ + aligned_size > MEMORY_POOL_SIZE) {
-            std::string msg = "ROOT Fatal: Pool Full (" + std::to_string(pool_offset_) + ")";
+            std::string msg = "FRP Fatal: Pool Full (" + std::to_string(pool_offset_) + ")";
             error_handler_(msg.c_str());
             throw std::bad_alloc(); 
         }
@@ -213,8 +270,8 @@ public:
     void register_task(Beh* b, const Sig& s) {
         static_assert(sizeof(Sig) <= MAX_SIGNAL_BYTES, "Signal capture too large");
         if (task_count_ >= static_cast<int>(MAX_TASKS)) {
-            error_handler_("ROOT Fatal: Task Limit Exceeded");
-            throw std::length_error("ROOT Task Limit");
+            error_handler_("FRP Fatal: Task Limit Exceeded");
+            throw std::length_error("FRP Task Limit");
         }
         Task& t = tasks_[task_count_];
         t.behavior_ptr = b;
@@ -256,10 +313,6 @@ public:
     int get_task_count() const { return task_count_; }
     size_t get_pool_size() const { return MEMORY_POOL_SIZE; }
 };
-
-// Backward compatibility alias
-template<size_t MEMORY_POOL_SIZE = 4096, size_t MAX_TASKS = 64, size_t MAX_SIGNAL_BYTES = 48>
-using EspFRP = RootEngine<MEMORY_POOL_SIZE, MAX_TASKS, MAX_SIGNAL_BYTES>;
 
 // ============================================================================
 // PART 4: FLUENT BUILDER (Simplified: Pipe for signals, methods for behaviors)
@@ -349,6 +402,85 @@ struct Chain {
         return [b](int) { return b->get(); };
     }
 
+    // --- HOLD LAZY WINDOW (Time-Aware Causal Window) ---
+    template<size_t MAX_N, typename T>
+    auto hold_lazy_window(T initial_val) const {
+        using WindowType = CausalWindow<T, MAX_N>;
+        
+        // Store window directly in arena, behavior stores pointer
+        WindowType* window_ptr = engine.template allocate_behavior<WindowType>();
+        window_ptr->push(initial_val, 0);
+        
+        // Track last millis separately (can be stored in a small struct if needed)
+        struct TimeState {
+            uint32_t last_millis;
+            TimeState() : last_millis(millis()) {}
+        };
+        TimeState* time_state = engine.template allocate_behavior<TimeState>();
+        
+        // Create signal that captures both pointers
+        auto time_aware_signal = [window_ptr, time_state, signal = this->signal](int t) {
+            uint32_t now = millis();
+            uint32_t dt = now - time_state->last_millis;
+            T val = signal(t);
+            window_ptr->push(val, dt);
+            time_state->last_millis = now;
+            return val; // Return value for behavior (though we don't use it)
+        };
+        
+        // Create a dummy behavior just to register the task
+        struct VoidState {};
+        auto dummy_update = [](VoidState s, T) { return s; };
+        using BehType = Behavior<VoidState, decltype(dummy_update)>;
+        BehType* b = engine.template allocate_behavior<BehType>(VoidState{}, dummy_update);
+        engine.register_task(b, time_aware_signal);
+        
+        // Return a handle that gives direct access to the window
+        return [window_ptr](int) -> WindowType& {
+            return *window_ptr;
+        };
+    }
+
+    // --- HOLD LAZY WINDOW SIGNAL (Composable Version) ---
+    // Returns a signal instead of window reference, allowing further composition
+    template<size_t MAX_N, typename T>
+    auto hold_lazy_window_signal(T initial_val) const {
+        using WindowType = CausalWindow<T, MAX_N>;
+        
+        // Store window directly in arena
+        WindowType* window_ptr = engine.template allocate_behavior<WindowType>();
+        window_ptr->push(initial_val, 0);
+        
+        // Track time state
+        struct TimeState {
+            uint32_t last_millis;
+            TimeState() : last_millis(millis()) {}
+        };
+        TimeState* time_state = engine.template allocate_behavior<TimeState>();
+        
+        // Create signal that populates the window
+        auto time_aware_signal = [window_ptr, time_state, signal = this->signal](int t) {
+            uint32_t now = millis();
+            uint32_t dt = now - time_state->last_millis;
+            T val = signal(t);
+            window_ptr->push(val, dt);
+            time_state->last_millis = now;
+            return val;
+        };
+        
+        // Register task
+        struct VoidState {};
+        auto dummy_update = [](VoidState s, T) { return s; };
+        using BehType = Behavior<VoidState, decltype(dummy_update)>;
+        BehType* b = engine.template allocate_behavior<BehType>(VoidState{}, dummy_update);
+        engine.register_task(b, time_aware_signal);
+        
+        // Return a signal that returns the current window value (composable!)
+        return [window_ptr](int) -> T {
+            return window_ptr->current();
+        };
+    }
+
     template<typename EfFn>
     auto perform(EfFn effect) const {
         struct VoidState {};
@@ -363,6 +495,46 @@ struct Chain {
         };
         hold(VoidState{}, runner);
         return *this;
+    }
+
+    // --- DELAY OPERATOR (Time-Aware Delay) ---
+    template<size_t MAX_N = 100>
+    auto delay(uint32_t delay_ms) const {
+        using T = decltype(signal(0));
+        using WindowType = CausalWindow<T, MAX_N>;
+        
+        // Allocate window in arena
+        WindowType* arena_cell = engine.template allocate_behavior<WindowType>();
+        
+        // Track time state
+        struct TimeState { 
+            uint32_t last_m; 
+            TimeState() : last_m(millis()) {}
+        };
+        TimeState* t_state = engine.template allocate_behavior<TimeState>();
+        
+        // Background observer task that populates the window
+        auto spy_task = [arena_cell, t_state, signal = this->signal](int t) {
+            uint32_t now = millis();
+            uint32_t dt = now - t_state->last_m;
+            T val = signal(t);
+            arena_cell->push(val, dt);
+            t_state->last_m = now;
+            return val;
+        };
+        
+        // Register the memory-builder task
+        struct VoidState {};
+        auto dummy_update = [](VoidState s, T) { return s; };
+        using BehType = Behavior<VoidState, decltype(dummy_update)>;
+        BehType* b = engine.template allocate_behavior<BehType>(VoidState{}, dummy_update);
+        engine.register_task(b, spy_task);
+        
+        // Return a pure signal that looks back in time
+        return [arena_cell, delay_ms](int t) -> T {
+            // Look back delay_ms milliseconds in the causal window
+            return arena_cell->lookup_ms(delay_ms);
+        };
     }
 };
 
@@ -471,6 +643,20 @@ auto hold_window(T initial_val) {
     return HoldWindowOperator<N, T>{initial_val};
 }
 
+template<size_t MAX_N, typename T>
+struct HoldLazyWindowOperator {
+    T initial_val;
+    template<typename ChainType>
+    auto operator()(const ChainType& chain) const {
+        return chain.template hold_lazy_window<MAX_N>(initial_val);
+    }
+};
+
+template<size_t MAX_N, typename T>
+auto hold_lazy_window(T initial_val) {
+    return HoldLazyWindowOperator<MAX_N, T>{initial_val};
+}
+
 template<typename EfFn>
 struct PerformOperator {
     EfFn effect;
@@ -483,6 +669,32 @@ struct PerformOperator {
 template<typename EfFn>
 auto perform(EfFn effect) {
     return PerformOperator<EfFn>{effect};
+}
+
+// --- DELAY OPERATOR (Pipe-Compatible) ---
+template<size_t MAX_N = 100>
+struct DelayOperator {
+    uint32_t delay_ms;
+    
+    // For Chain objects (method chaining)
+    template<typename Engine, typename Signal>
+    auto operator()(const Chain<Engine, Signal>& chain) const {
+        return chain.template delay<MAX_N>(delay_ms);
+    }
+    
+    // For signals (pipe operator) - create a new Chain first
+    template<typename Signal>
+    auto operator()(const Signal& sig) const {
+        // This won't work directly - delay needs an engine
+        // So we need to wrap it differently
+        static_assert(sizeof(Signal) == 0, "delay() must be used as a method on Chain, not as a pipe operator");
+        return sig;
+    }
+};
+
+template<size_t MAX_N = 100>
+auto delay(uint32_t ms) {
+    return DelayOperator<MAX_N>{ms};
 }
 
 // ============================================================================
